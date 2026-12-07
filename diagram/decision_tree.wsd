@@ -1,0 +1,56 @@
+@startwbs
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "Segoe UI"
+skinparam defaultFontSize 12
+skinparam shadowing false
+
+skinparam wbsDiagram {
+  BackgroundColor #F8FAFC
+  BorderColor #475569
+  BorderThickness 1.3
+  FontColor #1E293B
+  ArrowColor #475569
+  ArrowThickness 1.2
+}
+
+<style>
+wbsDiagram {
+  .hijau {
+    BackgroundColor #DCFCE7
+    BorderColor #16A34A
+  }
+  .merah {
+    BackgroundColor #FEE2E2
+    BorderColor #DC2626
+  }
+  .kuning {
+    BackgroundColor #FEF9C3
+    BorderColor #CA8A04
+  }
+  .header {
+    BackgroundColor #EFF6FF
+    BorderColor #2563EB
+  }
+}
+</style>
+
+* **Input Masalah IT Cabang**\n(Contoh: "Printer POS Mati" / "Gagal Close Bill" / "Wi-Fi Putus") <<header>>
+
+** **Fase 1: Filter AI (Chatbot RAG)**\nSistem mencari panduan pada SOP & log tiket selesai <<header>>
+*** **Panduan Rujukan Ditemukan**\nDitampilkan kepada staf cabang
+**** **Staf Cabang Berhasil Memperbaiki**\nSelesai Tanpa Tiket (Ticket Deflection) <<hijau>>
+**** **Staf Cabang Gagal Memperbaiki**\nMasuk ke Alur Eskalasi (Lanjut ke Fase 2) <<merah>>
+*** **Panduan Rujukan Tidak Tersedia**\nMasuk ke Alur Eskalasi (Lanjut ke Fase 2) <<merah>>
+
+** **Fase 2: Klasifikasi Kategori & Form Dinamis**\nSistem memetakan konteks keluhan cabang <<header>>
+*** **Kategori Hardware (Perangkat Fisik)**\n(Contoh: Printer Error, Kabel Putus, Tablet Rusak)
+**** **Form Hardware Dinamis**\n- Nomor Aset Perangkat\n- Foto Fisik Kerusakan\n- Lokasi Perangkat
+***** **Fase 3: Routing Tiket**\nTiket & SLA aktif, dikirim ke IT Support <<kuning>>
+*** **Kategori Software (Sistem / Aplikasi)**\n(Contoh: POS Error, Gagal Close Bill, Login)
+**** **Form Software Dinamis**\n- Nama Aplikasi (Dropdown)\n- Screenshot Pesan Error\n- Langkah Terakhir Sebelum Error
+***** **Fase 3: Routing Tiket**\nTiket & SLA aktif, dikirim ke IT Support <<kuning>>
+*** **Kategori Network (Jaringan)**\n(Contoh: Wi-Fi Putus, Internet Lambat, LAN Mati)
+**** **Form Network Dinamis**\n- Perangkat (Router, Modem, Switch, AP)\n- Status Lampu Indikator & Koneksi\n- Cakupan Gangguan di Cabang
+***** **Fase 3: Routing Tiket**\nTiket & SLA aktif, dikirim ke IT Support <<kuning>>
+
+@endwbs

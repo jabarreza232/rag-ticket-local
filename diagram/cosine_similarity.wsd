@@ -1,0 +1,57 @@
+@startuml
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "Segoe UI"
+skinparam defaultFontSize 12
+skinparam shadowing false
+
+skinparam activity {
+  BackgroundColor #F4F7FA
+  BorderColor #64748B
+  BorderThickness 1.2
+  FontColor #1E293B
+  DiamondBackgroundColor #FFF7ED
+  DiamondBorderColor #EA580C
+  DiamondFontColor #1E293B
+}
+
+skinparam arrow {
+  Color #475569
+  Thickness 1.2
+}
+
+skinparam note {
+  BackgroundColor #FEF2F2
+  BorderColor #DC2626
+  FontColor #1E293B
+}
+
+title Alur Pencarian Kemiripan (Cosine Similarity) & Panduan Mandiri RAG
+
+start
+
+:Staf cabang mengetik keluhan gangguan\ndi kolom Chatbot RAG;
+
+:Sistem mengubah teks keluhan menjadi\nangka koordinat (Vektor Pertanyaan);
+
+:Sistem mencocokkan Vektor Pertanyaan dengan\nseluruh potongan SOP & riwayat tiket di database\nmenggunakan rumus **Cosine Similarity**;
+
+note right
+  **Rumus Cosine Similarity:**
+  Menghitung kemiripan arah makna
+  dengan skor **0 sampai 1**
+  (semakin mendekati 1 = semakin mirip)
+end note
+
+if (Apakah ada dokumen dengan\nskor kemiripan minimal 0,20?) then (Tidak: Semua < 0,20)
+  :Sistem menahan AI agar tidak\nmengarang jawaban (cegah halusinasi);
+  :Chatbot menyarankan staf cabang\nmembuat tiket eskalasi baru;
+  stop
+else (Ya: Ada skor >= 0,20)
+  :Ambil maksimal **15 potongan dokumen**\ndengan nilai kemiripan tertinggi;
+  :Saring ulang (reranking) untuk memilih\n**3 sampai 5 panduan paling cocok**;
+  :AI (Gemini Flash) merangkum langkah\nperbaikan berdasarkan panduan tersebut;
+  :Tampilkan panduan perbaikan mandiri\nkepada staf cabang;
+  stop
+endif
+
+@enduml

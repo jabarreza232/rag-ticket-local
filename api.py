@@ -13,19 +13,21 @@ import json
 import logging
 import math
 import os
+import re
 from contextlib import asynccontextmanager
 from typing import Any, Optional
-import re
+
 import requests
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from requests.auth import HTTPBasicAuth
-from sentence_transformers import CrossEncoder
-from schemas import AnalyzeRequest, AnalyzeResponse, ChatMessage, ChatRequest
-
 from langchain_chroma import Chroma
-from langchain_community.document_loaders import DirectoryLoader, PyPDFLoader, TextLoader
+from langchain_community.document_loaders import (
+    DirectoryLoader,
+    Docx2txtLoader,
+    PyPDFLoader,
+    TextLoader,
+)
 from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.output_parsers import StrOutputParser
@@ -34,6 +36,10 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_google_genai.chat_models import GoogleAPIError, GoogleRateLimitError
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from requests.auth import HTTPBasicAuth
+from sentence_transformers import CrossEncoder
+
+from schemas import AnalyzeRequest, AnalyzeResponse, ChatMessage, ChatRequest
 
 
 # -----------------------------------------------------------------------------
@@ -82,15 +88,14 @@ LARAVEL_TIMEOUT_SECONDS = int(os.getenv("LARAVEL_TIMEOUT_SECONDS", "30"))
 
 DOCS_DIR = os.getenv("DOCS_DIR", "./Raw RAG Document")
 
-EMBEDDING_MODEL = os.getenv(
-    "EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-0.6B"
-)
-RERANKER_MODEL = os.getenv(
-    "RERANKER_MODEL", "Qwen/Qwen3-Reranker-0.6B"
-)
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-0.6B")
+RERANKER_MODEL = os.getenv("RERANKER_MODEL", "Qwen/Qwen3-Reranker-0.6B")
 RAG_DEVICE = os.getenv("RAG_DEVICE", "cpu")
 RAG_ENABLE_RERANKER = os.getenv("RAG_ENABLE_RERANKER", "true").lower() in {
-    "1", "true", "yes", "on"
+    "1",
+    "true",
+    "yes",
+    "on",
 }
 
 RAG_RETRIEVAL_K = max(1, int(os.getenv("RAG_RETRIEVAL_K", "15")))
@@ -100,6 +105,7 @@ RAG_CHUNK_SIZE = max(200, int(os.getenv("RAG_CHUNK_SIZE", "900")))
 RAG_CHUNK_OVERLAP = max(
     0, min(int(os.getenv("RAG_CHUNK_OVERLAP", "150")), RAG_CHUNK_SIZE - 1)
 )
+RAG_CHUNK_LOG_SAMPLES = max(0, int(os.getenv("RAG_CHUNK_LOG_SAMPLES", "5")))
 RAG_EMBED_BATCH_SIZE = max(1, int(os.getenv("RAG_EMBED_BATCH_SIZE", "16")))
 RAG_RERANK_BATCH_SIZE = max(1, int(os.getenv("RAG_RERANK_BATCH_SIZE", "4")))
 RAG_RERANK_MAX_LENGTH = max(128, int(os.getenv("RAG_RERANK_MAX_LENGTH", "2048")))
@@ -158,7 +164,7 @@ rag_state: dict[str, Any] = {
 # Document ingestion
 # -----------------------------------------------------------------------------
 def load_local_sop_documents(folder_path: str) -> list[Document]:
-    """Load all PDF and TXT SOP files from the configured directory."""
+    """Load all PDF, TXT, and DOCX SOP files from the configured directory."""
     if not os.path.isdir(folder_path):
         logger.warning("Folder SOP tidak ditemukan: %s", folder_path)
         return []
@@ -180,8 +186,19 @@ def load_local_sop_documents(folder_path: str) -> list[Document]:
         show_progress=False,
         silent_errors=True,
     )
+    docx_loader = DirectoryLoader(
+        folder_path,
+        glob="**/*.[dD][oO][cC][xX]",
+        loader_cls=Docx2txtLoader,
+        show_progress=False,
+        silent_errors=False,
+    )
 
-    for loader_name, loader in (("PDF", pdf_loader), ("TXT", txt_loader)):
+    for loader_name, loader in (
+        ("PDF", pdf_loader),
+        ("TXT", txt_loader),
+        ("DOCX", docx_loader),
+    ):
         try:
             loaded = loader.load()
             for doc in loaded:
@@ -299,6 +316,51 @@ def create_reranker() -> Optional[CrossEncoder]:
     )
 
 
+def enrich_and_log_chunks(chunks: list[Document], sample_limit: int = 5) -> None:
+    """Tambahkan metadata indeks/panjang karakter dan cetak contoh hasil chunking ke log."""
+    doc_chunk_counter: dict[str, int] = {}
+
+    for global_idx, chunk in enumerate(chunks, start=1):
+        source = str(chunk.metadata.get("source", "unknown"))
+        doc_chunk_counter[source] = doc_chunk_counter.get(source, 0) + 1
+
+        # Perkaya metadata agar mudah diaudit saat retrieval maupun di log
+        chunk.metadata["chunk_global_id"] = global_idx
+        chunk.metadata["chunk_index_in_doc"] = doc_chunk_counter[source]
+        chunk.metadata["char_length"] = len(chunk.page_content)
+
+    logger.info(
+        "Ringkasan Chunking: total_chunks=%s | chunk_size=%s | chunk_overlap=%s",
+        len(chunks),
+        RAG_CHUNK_SIZE,
+        RAG_CHUNK_OVERLAP,
+    )
+
+    if sample_limit <= 0:
+        return
+
+    logger.info(
+        "=== MENAMPILKAN %s CONTOH HASIL CHUNKING & METADATA ===",
+        min(sample_limit, len(chunks)),
+    )
+    for chunk in chunks[:sample_limit]:
+        preview = chunk.page_content.replace("\n", "\\n")
+        if len(preview) > 220:
+            preview = f"{preview[:110]} ... [DIPOTONG] ... {preview[-110:]}"
+
+        logger.info(
+            "\n[Chunk #%s]\n"
+            "  Metadata : %s\n"
+            "  Panjang  : %s karakter (batas maks: %s)\n"
+            '  Preview  : "%s"',
+            chunk.metadata["chunk_global_id"],
+            json.dumps(chunk.metadata, ensure_ascii=False),
+            chunk.metadata["char_length"],
+            RAG_CHUNK_SIZE,
+            preview,
+        )
+
+
 def init_rag() -> None:
     """Load knowledge, create vector index and initialize LLM/reranker."""
     if not GOOGLE_API_KEY:
@@ -324,7 +386,7 @@ def init_rag() -> None:
     all_docs = sop_docs + ticket_docs
     if not all_docs:
         raise RuntimeError(
-            f"Tidak ada dokumen RAG. Tambahkan PDF/TXT ke '{DOCS_DIR}' "
+            f"Tidak ada dokumen RAG. Tambahkan PDF/TXT/DOCX ke '{DOCS_DIR}' "
             "atau pastikan endpoint Laravel /knowledge mengembalikan data."
         )
 
@@ -338,6 +400,7 @@ def init_rag() -> None:
     if not chunks:
         raise RuntimeError("Dokumen ditemukan, tetapi tidak menghasilkan chunk RAG.")
 
+    enrich_and_log_chunks(chunks, sample_limit=RAG_CHUNK_LOG_SAMPLES)
     logger.info(
         "Membuat embedding %s chunk menggunakan %s...",
         len(chunks),
@@ -473,7 +536,7 @@ def retrieve_documents(
 
 
 def build_context(
-    relevant: list[tuple[Document, float, Optional[float]]]
+    relevant: list[tuple[Document, float, Optional[float]]],
 ) -> str:
     context_parts: list[str] = []
     for index, (doc, similarity, rerank_score) in enumerate(relevant, start=1):
@@ -490,7 +553,7 @@ def build_context(
 
 
 def get_sources(
-    relevant: list[tuple[Document, float, Optional[float]]]
+    relevant: list[tuple[Document, float, Optional[float]]],
 ) -> list[str]:
     # Preserve source order while removing duplicates.
     return list(
@@ -506,8 +569,8 @@ def clean_json_response(raw_text: str) -> str:
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
         cleaned = cleaned.replace("```json", "", 1).replace("```", "", 1).strip()
-        if cleaned.endswith("```"):
-            cleaned = cleaned[:-3].strip()
+    if cleaned.endswith("```"):
+        cleaned = cleaned[:-3].strip()
 
     start = cleaned.find("{")
     end = cleaned.rfind("}")
@@ -532,7 +595,7 @@ def invoke_gemini(runnable: Any, inputs: dict[str, Any]) -> Any:
 
 
 # -----------------------------------------------------------------------------
-# FastAPI lifecycle and schemas
+# FastAPI lifecycle and endpoints
 # -----------------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -577,7 +640,9 @@ def try_fast_smalltalk(text: str) -> Optional[AnalyzeResponse]:
     lowered = cleaned.lower()
     words = set(re.findall(r"\w+", lowered))
 
-    if words & ISSUE_KEYWORDS or any(kw in lowered for kw in ("tidak bisa", "gak bisa", "ga bisa", "nggak bisa")):
+    if words & ISSUE_KEYWORDS or any(
+        kw in lowered for kw in ("tidak bisa", "gak bisa", "ga bisa", "nggak bisa")
+    ):
         return None
 
     if GREETING_PATTERNS.match(cleaned):
@@ -611,6 +676,8 @@ def try_fast_smalltalk(text: str) -> Optional[AnalyzeResponse]:
         )
 
     return None
+
+
 @app.get("/api/health")
 def health_check() -> dict[str, Any]:
     """Small health endpoint for checking whether the RAG index is ready."""
@@ -625,9 +692,9 @@ def health_check() -> dict[str, Any]:
         "llm_model": GEMINI_MODEL,
     }
 
+
 @app.post("/api/analyze-issue", response_model=AnalyzeResponse)
 def analyze_issue(req: AnalyzeRequest) -> AnalyzeResponse:
-
     fast_reply = try_fast_smalltalk(req.issue)
     if fast_reply is not None:
         return fast_reply
@@ -636,18 +703,26 @@ def analyze_issue(req: AnalyzeRequest) -> AnalyzeResponse:
         raise HTTPException(status_code=503, detail="RAG engine belum siap.")
 
     llm = rag_state["llm"]
-    search_query = f"Cabang: {req.branch_name}\nKeluhan: {req.issue}" if req.branch_name else req.issue
+    search_query = (
+        f"Cabang: {req.branch_name}\nKeluhan: {req.issue}"
+        if req.branch_name
+        else req.issue
+    )
 
     relevant = retrieve_documents(search_query, final_k=min(RAG_FINAL_K, 3))
     context_str = build_context(relevant) if relevant else "TIDAK ADA KONTEKS SOP."
     sources = get_sources(relevant) if relevant else []
 
-    recent_history = "\n".join(
-        f"{m.role.upper()}: {m.content}" for m in req.history[-4:]
-    ) or "Belum ada riwayat."
+    recent_history = (
+        "\n".join(f"{m.role.upper()}: {m.content}" for m in req.history[-4:])
+        or "Belum ada riwayat."
+    )
 
-    combined_prompt = ChatPromptTemplate.from_messages([
-        ("system", """Anda adalah asisten IT Helpdesk cabang yang ramah dan interaktif.
+    combined_prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                """Anda adalah asisten IT Helpdesk cabang yang ramah dan interaktif.
 Analisa pesan user dengan memperhatikan riwayat percakapan singkat dan konteks SOP di bawah.
 
 Langkah 1 — Tentukan `intent` pesan user:
@@ -676,9 +751,11 @@ Riwayat Percakapan:
 {history}
 
 Konteks SOP & Tiket Resolved:
-{context}"""),
-        ("human", "{issue}"),
-    ])
+{context}""",
+            ),
+            ("human", "{issue}"),
+        ]
+    )
 
     raw = clean_json_response(
         invoke_gemini(
@@ -707,7 +784,12 @@ Konteks SOP & Tiket Resolved:
     except Exception:
         intent = "IT_ISSUE"
         chat_reply = None
-        sop_found, sop_solution, category, reason = False, None, "HARDWARE", "Fallback klasifikasi."
+        sop_found, sop_solution, category, reason = (
+            False,
+            None,
+            "HARDWARE",
+            "Fallback klasifikasi.",
+        )
 
     routing_target = (
         "IT Support" if category == "HARDWARE" else "IT Application / Remote Support"
@@ -727,7 +809,6 @@ Konteks SOP & Tiket Resolved:
 
 @app.post("/api/chat")
 def chat_endpoint(req: ChatRequest) -> dict[str, Any]:
-
     fast_reply = try_fast_smalltalk(req.question)
     if fast_reply is not None and fast_reply.chat_reply:
         return {
@@ -735,6 +816,7 @@ def chat_endpoint(req: ChatRequest) -> dict[str, Any]:
             "need_escalation": False,
             "sources": [],
         }
+
     chain = rag_state.get("chain")
     if rag_state.get("vector_db") is None or chain is None:
         raise HTTPException(status_code=503, detail="RAG engine belum siap.")
@@ -762,7 +844,7 @@ def chat_endpoint(req: ChatRequest) -> dict[str, Any]:
                 "context": context_str,
                 "chat_history": lc_history,
                 "question": req.question,
-            }
+            },
         ).strip()
 
         need_escalation = "ESKALASI_DIBUTUHKAN" in answer
@@ -795,7 +877,9 @@ def chat_endpoint(req: ChatRequest) -> dict[str, Any]:
             ).raise_for_status()
         except requests.RequestException:
             # Chat response remains available even if the optional webhook fails.
-            logger.exception("Gagal mengirim webhook Laravel untuk ticket_id=%s", req.ticket_id)
+            logger.exception(
+                "Gagal mengirim webhook Laravel untuk ticket_id=%s", req.ticket_id
+            )
 
     return {
         "answer": answer,
